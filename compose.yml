@@ -1,0 +1,55 @@
+
+services:
+
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: minisoc_n8n_CarlosVal
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_HOST=localhost
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - NODE_ENV=production
+      - TZ=Europe/Madrid
+      - N8N_BASIC_AUTH_ACTIVE=false
+      - N8N_USER_MANAGEMENT_DISABLED=true
+
+      # Persistencia (SQLite)
+      - DB_TYPE=sqlite
+      - DB_SQLITE_PATH=/home/node/.n8n/database.sqlite
+      # AÑADIR ESTAS LÍNEAS:
+      - N8N_DEFAULT_BINARY_DATA_MODE=filesystem
+      - NODE_FUNCTION_ALLOW_EXTERNAL=*
+      - NODE_OPTIONS=--max-old-space-size=2048
+      - EXECUTIONS_TIMEOUT=300
+      - EXECUTIONS_TIMEOUT_MAX=300
+
+    volumes:
+      - minisoc-n8n_n8n_data:/home/node/.n8n
+#      - ./logs:/data/logs   # /Carpeta local "logs" accesible dentro del contenedor
+#      - ./alerts:/data/alerts
+      - ./data:/data
+
+    # Esto permite acceder desde dentro del contenedor al host
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    networks:
+      - minisoc-net
+    user: "1000:1000"
+
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:5678/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 4
+
+networks:
+  minisoc-net:
+    driver: bridge
+
+volumes:
+  minisoc-n8n_n8n_data:
+    external: true

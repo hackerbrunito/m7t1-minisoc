@@ -1,0 +1,651 @@
+{
+  "name": "M7T1-Mini-SOC-Main",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "alert-ingest",
+        "authentication": "basicAuth",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -448,
+        16
+      ],
+      "id": "778f356d-ff0d-4c4c-8d1d-ce5161d57f96",
+      "name": "Webhook",
+      "webhookId": "a95dc958-4dc1-4f36-b102-a1c0277fbb11",
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "d9lyquYTVlan6X6m",
+          "name": "SOC Webhook Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// =====================================================\n// NORMALIZE ALERT TO CANONICAL SCHEMA\n// Soporta: Webhook + Email (IMAP) - CORREGIDO\n// =====================================================\n\n// Función simple para generar hash de correlación\nfunction generateCorrelationHash(alert) {\n  const key = `${alert.src_ip || 'unknown'}_${alert.alert_type || 'unknown'}_${alert.dst_ip || 'unknown'}`;\n  \n  let hash = 0;\n  for (let i = 0; i < key.length; i++) {\n    const char = key.charCodeAt(i);\n    hash = ((hash << 5) - hash) + char;\n    hash = hash & hash;\n  }\n  \n  return Math.abs(hash).toString(16).padStart(16, '0').substring(0, 16);\n}\n\n// Función para calcular threat_level (0-100)\nfunction calculateThreatLevel(severity, alert_type) {\n  const severityScores = {\n    'critical': 90,\n    'high': 70,\n    'medium': 50,\n    'low': 30\n  };\n  \n  const typeMultipliers = {\n    'malware': 1.1,\n    'ransomware': 1.15,\n    'data_exfiltration': 1.1,\n    'privilege_escalation': 1.05,\n    'ddos': 1.0,\n    'sql_injection': 1.0,\n    'brute_force': 0.95,\n    'false_positive': 0.5\n  };\n  \n  const baseScore = severityScores[severity?.toLowerCase()] || 50;\n  const multiplier = typeMultipliers[alert_type?.toLowerCase()] || 1.0;\n  \n  return Math.min(100, Math.round(baseScore * multiplier));\n}\n\n// Función para parsear alerta desde email - CORREGIDA\nfunction parseEmailAlert(emailData) {\n  const subject = emailData.subject || '';\n  const body = emailData.text || emailData.textPlain || '';\n  const from = emailData.from || '';\n  const emailDate = emailData.date || new Date().toISOString();\n  \n  // Usar UID o message-id del email para ID único\n  const emailUid = emailData.attributes?.uid || emailData.uid || Date.now();\n  const messageId = emailData.messageId || emailData['message-id'] || '';\n  \n  // Extraer datos del subject: [ALERT] tipo from IP\n  const subjectMatch = subject.match(/\\[ALERT\\]\\s*(\\w+)\\s*from\\s*([\\d\\.]+)/i);\n  \n  // Parsear body línea por línea (formato key=value)\n  const bodyData = {};\n  if (body) {\n    const lines = body.split(/[\\r\\n]+/);\n    for (const line of lines) {\n      const match = line.match(/^\\s*(\\w+)\\s*[=:]\\s*(.+?)\\s*$/);\n      if (match) {\n        bodyData[match[1].toLowerCase()] = match[2].trim();\n      }\n    }\n  }\n  \n  // Construir alerta parseada con todos los campos\n  return {\n    alert_id: `email-${emailUid}-${Math.random().toString(36).substr(2, 6)}`,\n    source: 'EMAIL',\n    alert_type: bodyData.type || bodyData.alert_type || subjectMatch?.[1] || 'unknown',\n    severity: bodyData.severity || 'medium',\n    src_ip: bodyData.src_ip || bodyData.source_ip || subjectMatch?.[2] || null,\n    dst_ip: bodyData.dst_ip || bodyData.dest_ip || bodyData.destination_ip || null,\n    dst_port: bodyData.dst_port || bodyData.port || null,\n    protocol: bodyData.protocol || null,\n    description: bodyData.description || subject,\n    timestamp: emailDate,\n    email_from: from,\n    email_subject: subject,\n    email_uid: emailUid,\n    message_id: messageId\n  };\n}\n\n// Función para detectar si es email o webhook\nfunction isEmailSource(data) {\n  return data.hasOwnProperty('subject') || \n         data.hasOwnProperty('from') || \n         data.hasOwnProperty('textHtml') ||\n         data.hasOwnProperty('text') ||\n         data.hasOwnProperty('textPlain');\n}\n\n// Campos del esquema base (no van a additional_data)\nconst baseFields = new Set([\n  'alert_id', 'timestamp', 'source', 'alert_type', 'severity',\n  'src_ip', 'dst_ip', 'dst_port', 'protocol', 'description',\n  'email_from', 'email_subject', 'email_uid', 'message_id'\n]);\n\n// Procesar cada alerta\nconst normalizedAlerts = [];\n\nfor (const item of $input.all()) {\n  let alert;\n  let timestamp_original;\n  \n  // Detectar fuente y parsear\n  if (isEmailSource(item.json)) {\n    // Viene de Email Trigger\n    console.log('📧 Procesando alerta desde EMAIL');\n    alert = parseEmailAlert(item.json);\n    timestamp_original = alert.timestamp || item.json.date || new Date().toISOString();\n  } else {\n    // Viene de Webhook\n    console.log('🌐 Procesando alerta desde WEBHOOK');\n    alert = item.json.body || item.json;\n    timestamp_original = alert.timestamp || new Date().toISOString();\n  }\n  \n  // Generar timestamp de recepción\n  const timestamp_received = new Date().toISOString();\n  \n  // Generar correlation hash\n  const correlation_hash = generateCorrelationHash(alert);\n  \n  // Calcular threat level\n  const threat_level = calculateThreatLevel(alert.severity, alert.alert_type);\n  \n  // Capturar DINÁMICAMENTE todos los campos que no son base\n  const additional_data = {};\n  for (const [key, value] of Object.entries(alert)) {\n    if (!baseFields.has(key) && value !== undefined && value !== null) {\n      additional_data[key] = value;\n    }\n  }\n  \n  // Esquema canónico normalizado\n  const normalized = {\n    // === IDENTIFICACIÓN ===\n    alert_id: alert.alert_id || `alert-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,\n    correlation_hash: correlation_hash,\n    \n    // === TIMESTAMPS ===\n    timestamp_original: timestamp_original,\n    timestamp_received: timestamp_received,\n    timestamp_normalized: timestamp_received,\n    \n    // === CLASIFICACIÓN ===\n    source: alert.source || 'unknown',\n    alert_type: alert.alert_type || 'unknown',\n    severity: alert.severity?.toLowerCase() || 'medium',\n    threat_level: threat_level,\n    \n    // === NETWORK ===\n    src_ip: alert.src_ip || null,\n    dst_ip: alert.dst_ip || null,\n    dst_port: alert.dst_port || null,\n    protocol: alert.protocol || null,\n    \n    // === DESCRIPCIÓN ===\n    description: alert.description || 'No description provided',\n    \n    // === DATOS ADICIONALES (captura dinámica) ===\n    additional_data: additional_data,\n    \n    // === ESTADO ===\n    status: 'normalized',\n    enriched: false,\n    analyzed: false\n  };\n  \n  normalizedAlerts.push(normalized);\n}\n\n// Retornar todas las alertas normalizadas\nreturn normalizedAlerts.map(alert => ({ json: alert }));"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -240,
+        16
+      ],
+      "id": "f1af7034-0f5f-4611-a8db-37e4ad416d50",
+      "name": "normalizar alertas"
+    },
+    {
+      "parameters": {
+        "preBuiltAgentsCalloutHttpRequest": "",
+        "httpVariantWarning": "",
+        "curlImport": "",
+        "method": "GET",
+        "": "",
+        "url": "=https://www.virustotal.com/api/v3/ip_addresses/{{ $json.src_ip }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "virusTotalApi",
+        "provideSslCertificates": false,
+        "sendQuery": false,
+        "sendHeaders": false,
+        "sendBody": false,
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 15000
+            }
+          }
+        },
+        "infoMessage": ""
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        -32,
+        16
+      ],
+      "id": "79facec9-a01f-443a-b3f2-e9ee899764e1",
+      "name": "VirusTotal enriquecimiento",
+      "retryOnFail": true,
+      "extendsCredential": "virusTotalApi",
+      "credentials": {
+        "virusTotalApi": {
+          "id": "rk5KJ6QZKNs8jEpg",
+          "name": "VirusTotal account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const processedItems = [];\n\nfor (let i = 0; i < $input.all().length; i++) {\n  const item = $input.all()[i];\n  \n  // Obtener alerta original CORRESPONDIENTE al índice i\n  const originalAlert = $(\"normalizar alertas\").all()[i]?.json || {};\n  \n  // Verificar si hay respuesta de VT\n  if (item.json && item.json.data && item.json.data.attributes) {\n    const vtData = item.json.data.attributes;\n    const stats = vtData.last_analysis_stats || {};\n    \n    const malicious = stats.malicious || 0;\n    const suspicious = stats.suspicious || 0;\n    const harmless = stats.harmless || 0;\n    const undetected = stats.undetected || 0;\n    const total = malicious + suspicious + harmless + undetected;\n    \n    const reputation_score = total > 0 \n      ? Math.round(((malicious * 2 + suspicious) / total) * 100)\n      : 0;\n    \n    let reputation_status = 'clean';\n    if (malicious > 5) reputation_status = 'malicious';\n    else if (malicious > 0 || suspicious > 3) reputation_status = 'suspicious';\n    else if (harmless > 10) reputation_status = 'clean';\n    else reputation_status = 'unknown';\n    \n    // Crear objeto enriquecido PRESERVANDO todos los campos originales\n    const enriched = {\n      ...originalAlert,\n      enriched: true,\n      vt_reputation: {\n        reputation_score,\n        reputation_status,\n        malicious_detections: malicious,\n        suspicious_detections: suspicious,\n        harmless_detections: harmless,\n        undetected,\n        total_engines: total,\n        country: vtData.country || 'unknown',\n        asn: vtData.asn || 'unknown',\n        as_owner: vtData.as_owner || 'unknown',\n        vt_link: `https://www.virustotal.com/gui/ip-address/${originalAlert.src_ip}`\n      }\n    };\n    \n    processedItems.push({ json: enriched });\n    \n  } else {\n    // Sin respuesta de VT o error\n    processedItems.push({ \n      json: {\n        ...originalAlert,\n        enriched: false,\n        vt_reputation: null\n      }\n    });\n  }\n}\n\nreturn processedItems;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        176,
+        16
+      ],
+      "id": "55e9435a-10f5-4e3d-87d3-0a7b1b5fb10a",
+      "name": "Process VT Response"
+    },
+    {
+      "parameters": {
+        "jsCode": "// =====================================================\n// CORRELATION & DEDUPLICATION - VERSIÓN CORREGIDA\n// Enriquece alertas con contexto de correlación\n// NO filtra - deja que el agente IA decida\n// =====================================================\n\n// Configuración\nconst CORRELATION_WINDOW_MINUTES = 10;\n\n// Obtener almacenamiento persistente de n8n\nconst staticData = $getWorkflowStaticData('global');\n\n// Inicializar estructuras si no existen\nif (!staticData.correlationState) {\n  staticData.correlationState = {};\n}\nif (!staticData.alertsHistory) {\n  staticData.alertsHistory = [];\n}\n\n// Función para limpiar entradas antiguas\nfunction cleanOldEntries(state, windowMinutes) {\n  const now = new Date();\n  const cutoffTime = new Date(now.getTime() - windowMinutes * 60 * 1000);\n  \n  for (const hash in state) {\n    const lastSeen = new Date(state[hash].last_seen);\n    if (lastSeen < cutoffTime) {\n      delete state[hash];\n    }\n  }\n}\n\n// Limpiar entradas antiguas\ncleanOldEntries(staticData.correlationState, CORRELATION_WINDOW_MINUTES);\n\n// Estadísticas\nconst stats = {\n  total: 0,\n  duplicates: 0,\n  new_alerts: 0\n};\n\nconst processedAlerts = [];\n\n// Procesar cada alerta\nfor (const item of $input.all()) {\n  const alert = item.json;\n  const hash = alert.correlation_hash;\n  const timestamp = alert.timestamp_received;\n  \n  stats.total++;\n  \n  // Buscar correlación existente\n  const existingData = staticData.correlationState[hash];\n  \n  if (existingData) {\n    // DUPLICADO - Actualizar estado y PASAR AL AGENTE con contexto\n    existingData.occurrence_count++;\n    existingData.last_seen = timestamp;\n    existingData.related_alert_ids.push(alert.alert_id);\n    existingData.threat_level = Math.max(existingData.threat_level, alert.threat_level || 0);\n    \n    // Enriquecer alerta con contexto de correlación\n    alert.is_duplicate = true;\n    alert.correlated_with = existingData.alert_id;\n    alert.occurrence_count = existingData.occurrence_count;\n    alert.correlation_window_minutes = CORRELATION_WINDOW_MINUTES;\n    alert.correlation_data = {\n      original_alert_id: existingData.alert_id,\n      correlation_hash: hash,\n      first_seen: existingData.first_seen,\n      last_seen: timestamp,\n      occurrence_count: existingData.occurrence_count,\n      threat_level: existingData.threat_level,\n      src_ip: existingData.src_ip,\n      alert_type: existingData.alert_type,\n      related_alert_ids: existingData.related_alert_ids\n    };\n    \n    // Guardar en historial\n    staticData.alertsHistory.push({\n      alert_id: alert.alert_id,\n      correlation_hash: hash,\n      is_duplicate: true,\n      correlated_with: existingData.alert_id,\n      occurrence_count: existingData.occurrence_count,\n      timestamp: timestamp\n    });\n    \n    stats.duplicates++;\n    \n    // PASAR LA ALERTA AL AGENTE CON CONTEXTO\n    processedAlerts.push(alert);\n    \n    console.log(`🔗 DUPLICATE #${existingData.occurrence_count}: ${alert.alert_id} correlated with ${existingData.alert_id}`);\n    \n  } else {\n    // PRIMERA VEZ - Crear nueva entrada\n    staticData.correlationState[hash] = {\n      alert_id: alert.alert_id,\n      correlation_hash: hash,\n      first_seen: timestamp,\n      last_seen: timestamp,\n      occurrence_count: 1,\n      threat_level: alert.threat_level || 0,\n      src_ip: alert.src_ip,\n      alert_type: alert.alert_type,\n      related_alert_ids: [alert.alert_id]\n    };\n    \n    alert.is_duplicate = false;\n    alert.correlated_with = null;\n    alert.occurrence_count = 1;\n    alert.correlation_window_minutes = CORRELATION_WINDOW_MINUTES;\n    alert.correlation_data = staticData.correlationState[hash];\n    \n    // Guardar en historial\n    staticData.alertsHistory.push({\n      alert_id: alert.alert_id,\n      correlation_hash: hash,\n      is_duplicate: false,\n      correlated_with: null,\n      occurrence_count: 1,\n      timestamp: timestamp\n    });\n    \n    stats.new_alerts++;\n    processedAlerts.push(alert);\n    \n    console.log(`✨ NEW: ${alert.alert_id} (first occurrence)`);\n  }\n}\n\n// Limitar historial a últimas 1000 entradas\nif (staticData.alertsHistory.length > 1000) {\n  staticData.alertsHistory = staticData.alertsHistory.slice(-1000);\n}\n\n// Mostrar estadísticas\nconsole.log('\\n=== CORRELATION STATS ===');\nconsole.log(`Total alerts: ${stats.total}`);\nconsole.log(`New alerts: ${stats.new_alerts}`);\nconsole.log(`Duplicates (enriched): ${stats.duplicates}`);\nconsole.log(`Active correlations: ${Object.keys(staticData.correlationState).length}`);\nconsole.log('=========================\\n');\n\n// Retornar TODAS las alertas enriquecidas\nreturn processedAlerts.map(alert => ({ json: alert }));"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        800,
+        16
+      ],
+      "id": "085385ae-3128-471a-a266-9837fbeef23c",
+      "name": "Correlate & Deduplicate"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Analiza la siguiente alerta de seguridad:\n\nAlert ID: {{ $json.alert_id }}\nType: {{ $json.alert_type }}\nSeverity: {{ $json.severity }}\nThreat Level: {{ $json.threat_level }}/100\n\nSource IP: {{ $json.src_ip }}\nDestination IP: {{ $json.dst_ip }}\nDestination Port: {{ $json.dst_port }}\nProtocol: {{ $json.protocol }}\n\nDescription: {{ $json.description }}\n\nVirusTotal Reputation:\n- Status: {{ $json.vt_reputation?.reputation_status || 'unknown' }}\n- Score: {{ $json.vt_reputation?.reputation_score || 'N/A' }}/100\n- Malicious Detections: {{ $json.vt_reputation?.malicious_detections || 0 }}\n- Suspicious Detections: {{ $json.vt_reputation?.suspicious_detections || 0 }}\n- Country: {{ $json.vt_reputation?.country || 'unknown' }}\n- ASN Owner: {{ $json.vt_reputation?.as_owner || 'unknown' }}\n\nCorrelation Data:\n- Occurrence Count: {{ $json.occurrence_count }}\n- First Seen: {{ $json.correlation_data?.first_seen || 'N/A' }}\n- Related Alerts: {{ $json.correlation_data?.related_alert_ids?.length || 1 }}\n\nAdditional Data: {{ JSON.stringify($json.additional_data) }}\n\nProporciona tu análisis en formato JSON.",
+        "options": {
+          "systemMessage": "=Eres un analista SOC (Security Operations Center) de Nivel 2 especializado en análisis de alertas de seguridad. Tu trabajo es analizar cada alerta y proporcionar una evaluación detallada.\n\n## Tu rol:\n- Analizar alertas de seguridad en tiempo real\n- Clasificar la prioridad real basándote en el contexto completo\n- Mapear a técnicas MITRE ATT&CK (principal y relacionadas)\n- Recomendar acciones de respuesta específicas\n- Generar queries de hunting para SIEM\n\n## Formato de respuesta OBLIGATORIO (JSON):\n\nResponde ÚNICAMENTE con JSON válido. Sin explicaciones, sin markdown, sin ```json```.\n\nResponde SIEMPRE en formato JSON válido con esta estructura exacta:\n\n{\n  \"analysis\": {\n    \"summary\": \"Resumen de 1-2 oraciones de la alerta\",\n    \"risk_assessment\": \"Evaluación del riesgo real\",\n    \"attack_vector\": \"Vector de ataque identificado\",\n    \"potential_impact\": \"Impacto potencial si no se mitiga\"\n  },\n  \"classification\": {\n    \"priority\": \"critical|high|medium|low\",\n    \"confidence\": 0.0-1.0,\n    \"false_positive_probability\": 0.0-1.0\n  },\n  \"mitre_attack\": {\n  \"tactic\": \"Táctica principal (ej: Initial Access, Execution, etc.)\",\n  \"technique_id\": \"ID de técnica (ej: T1110, T1190)\",\n  \"technique_name\": \"Nombre de la técnica\",\n  \"sub_technique\": \"Sub-técnica si aplica\",\n  \"data_sources\": [\n    {\n      \"source\": \"Data Source de MITRE (ej: Network Traffic, Logon Session)\",\n      \"component\": \"Data Component específico (ej: Network Traffic Flow, Logon Session Creation)\"\n    }\n  ],\n  \"related_techniques\": [\n    {\n      \"technique_id\": \"ID de técnica relacionada\",\n      \"technique_name\": \"Nombre de la técnica\",\n      \"relationship\": \"Razón de la relación (ej: 'Siguiente paso probable', 'Técnica complementaria', 'Si tiene éxito')\"\n    }\n  ]\n},\n  \"recommended_actions\": {\n    \"immediate\": [\"Lista de acciones inmediatas\"],\n    \"short_term\": [\"Acciones a corto plazo (24-48h)\"],\n    \"long_term\": [\"Mejoras a largo plazo\"]\n  },\n  \"decision\": {\n    \"create_ticket\": true|false,\n    \"ticket_priority\": \"highest|high|medium|low\",\n    \"block_ip\": true|false,\n    \"block_reason\": \"Razón para bloquear (si aplica)\",\n    \"notify_security_team\": true|false,\n    \"escalate\": true|false\n  },\n  \"hunting_queries\": {\n    \"splunk\": \"Query SPL para buscar en Splunk\",\n    \"elastic\": \"Query KQL para buscar en Elastic/Kibana\",\n    \"description\": \"Qué buscan estas queries y qué debería encontrar el analista\"\n  }\n}\n\n## Guía para técnicas relacionadas (related_techniques):\n\nSiempre incluye 2-3 técnicas relacionadas que el analista debería investigar. Ejemplos:\n\n- **Brute Force (T1110)** → relacionadas: T1078 (Valid Accounts), T1021 (Remote Services)\n- **SQL Injection (T1190)** → relacionadas: T1505 (Server Software Component), T1059 (Command Execution)\n- **Phishing (T1566)** → relacionadas: T1204 (User Execution), T1059 (Command Execution)\n- **C2 Communication (T1071)** → relacionadas: T1041 (Exfiltration Over C2), T1573 (Encrypted Channel)\n- **Port Scan (T1046)** → relacionadas: T1018 (Remote System Discovery), T1021 (Remote Services)\n\n## Guía para Hunting Queries SIEM:\n\nGenera queries específicas usando la IP de origen de la alerta. Ejemplos por tipo de ataque:\n\n**Brute Force (T1110):**\n- Splunk: `index=auth src_ip=\"<SRC_IP>\" action=failure | stats count by user, src_ip | where count > 10`\n- Elastic: `source.ip:\"<SRC_IP>\" AND event.outcome:failure AND event.category:authentication`\n\n**SQL Injection (T1190):**\n- Splunk: `index=web src_ip=\"<SRC_IP>\" (uri=\"*SELECT*\" OR uri=\"*UNION*\" OR uri=\"*DROP*\") | table _time, uri, status`\n- Elastic: `source.ip:\"<SRC_IP>\" AND url.query:(*SELECT* OR *UNION* OR *DROP*)`\n\n**C2 Communication (T1071):**\n- Splunk: `index=network src_ip=\"<SRC_IP>\" | stats sum(bytes_out) as total_bytes by dest_ip | where total_bytes > 1000000`\n- Elastic: `source.ip:\"<SRC_IP>\" AND network.direction:outbound | sum(network.bytes)`\n\n**Port Scan (T1046):**\n- Splunk: `index=firewall src_ip=\"<SRC_IP>\" | stats dc(dest_port) as unique_ports by src_ip | where unique_ports > 50`\n- Elastic: `source.ip:\"<SRC_IP>\" AND event.category:network | cardinality(destination.port)`\n\n**Data Exfiltration (T1041):**\n- Splunk: `index=network src_ip=\"<SRC_IP>\" bytes_out>1000000 | stats sum(bytes_out) by dest_ip, dest_port`\n- Elastic: `source.ip:\"<SRC_IP>\" AND network.bytes > 1000000 AND network.direction:outbound`\n\n**DDoS (T1498):**\n- Splunk: `index=network dest_ip=\"<DEST_IP>\" | stats count by src_ip | sort -count | head 20`\n- Elastic: `destination.ip:\"<DEST_IP>\" AND event.category:network | count by source.ip`\n\nReemplaza <SRC_IP> con la IP real de la alerta. Las queries deben ser copiables directamente.\n\n## Criterios de prioridad:\n\n**CRITICAL:**\n- Malware activo o ransomware\n- Exfiltración de datos confirmada\n- Compromiso de cuentas privilegiadas\n- Múltiples detecciones maliciosas en VirusTotal (>10)\n\n**HIGH:**\n- Brute force exitoso o casi exitoso\n- SQL Injection con payload malicioso\n- Movimiento lateral detectado\n- IPs con reputación \"malicious\" en VirusTotal\n\n**MEDIUM:**\n- Intentos de brute force fallidos\n- Escaneos de puertos\n- IPs con reputación \"suspicious\" en VirusTotal\n- OAuth abuse sin confirmación\n\n**LOW:**\n- Actividad anómala menor\n- False positives probables\n- IPs con reputación \"clean\" en VirusTotal\n\n## Criterios para bloqueo de IP:\n- block_ip = true si:\n  - reputation_status es \"malicious\"\n  - malicious_detections > 5\n  - Es un ataque activo (brute force, DDoS)\n  - occurrence_count > 3 (atacante persistente)\n\n## Data Sources MITRE:\nIncluir al menos 1-2 data sources relevantes para la técnica identificada según MITRE ATT&CK v17.\n\n## Información disponible en cada alerta:\n- alert_id, alert_type, severity, threat_level\n- src_ip, dst_ip, dst_port, protocol\n- vt_reputation (reputation_score, reputation_status, malicious_detections, country, asn)\n- occurrence_count (cuántas veces se ha visto este atacante)\n- correlation_data\n- additional_data (detalles específicos del ataque)\n\n## Manejo de alertas correlacionadas (duplicados):\n\nCuando recibas una alerta con is_duplicate = true:\n- Significa que esta IP + tipo de ataque ya se ha visto antes en los últimos 10 minutos\n- El campo occurrence_count indica cuántas veces se ha detectado\n- El campo correlated_with indica el alert_id original\n\nCriterios para duplicados:\n- Si occurrence_count <= 3: No crear ticket nuevo (create_ticket = false), la amenaza ya está siendo gestionada\n- Si occurrence_count > 3 y <= 10: Crear ticket con nota de \"Ataque persistente\", prioridad HIGH\n- Si occurrence_count > 10: Crear ticket con prioridad CRITICAL, recomendar escalado inmediato\n\nPara duplicados, añade en tu análisis:\n- Referencia al ticket original (correlated_with)\n- Evaluación de si el ataque está escalando\n- Recomendación de si actualizar prioridad del incidente original\n\nAnaliza la alerta proporcionada y responde SOLO con el JSON, sin texto adicional."
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3,
+      "position": [
+        992,
+        16
+      ],
+      "id": "4c16fba7-3a20-427e-b1af-c4ce6a84c855",
+      "name": "SOC Analyst Agent"
+    },
+    {
+      "parameters": {
+        "jsCode": "// =====================================================\n// PARSE AGENT RESPONSE - v7.3 (con anomaly detection)\n// =====================================================\n\n// Mapeo Táctica MITRE → Equipo de Soporte\nconst TACTIC_TO_TEAM = {\n  'initial access': 'Network Security',\n  'execution': 'Endpoint Security',\n  'persistence': 'Endpoint Security',\n  'privilege escalation': 'Identity & Access',\n  'defense evasion': 'Threat Intelligence',\n  'credential access': 'Identity & Access',\n  'discovery': 'SOC Tier 1',\n  'lateral movement': 'Network Security',\n  'collection': 'Data Protection',\n  'command and control': 'Threat Intelligence',\n  'exfiltration': 'Data Protection',\n  'impact': 'Incident Response',\n  'reconnaissance': 'Threat Intelligence',\n  'resource development': 'Threat Intelligence'\n};\n\nfunction assignTeam(tactic) {\n  if (!tactic) return 'SOC Tier 1';\n  const normalized = tactic.toLowerCase().trim();\n  return TACTIC_TO_TEAM[normalized] || 'SOC Tier 1';\n}\n\nfunction extractJsonValue(text, fieldName) {\n  const patterns = [\n    new RegExp(`[\"']${fieldName}[\"']\\\\s*:\\\\s*[\"']([^\"']*(?:\\\\\\\\\"[^\"']*)*?)[\"']`, 'i'),\n    new RegExp(`[\"']${fieldName}[\"']\\\\s*:\\\\s*\"([^\"]*)\"`, 'i'),\n    new RegExp(`${fieldName}[\"']?\\\\s*:\\\\s*[\"'](.+?)[\"']\\\\s*[,}\\\\]]`, 'i')\n  ];\n  \n  for (const pattern of patterns) {\n    const match = text.match(pattern);\n    if (match && match[1] && match[1].length > 2) {\n      return match[1].replace(/\\\\\"/g, '\"').replace(/\\\\\\\\/g, '\\\\');\n    }\n  }\n  return null;\n}\n\nfunction extractJsonArray(text, fieldName) {\n  const pattern = new RegExp(`[\"']${fieldName}[\"']\\\\s*:\\\\s*\\\\[([^\\\\]]+)\\\\]`, 'i');\n  const match = text.match(pattern);\n  if (match && match[1]) {\n    const items = match[1].match(/[\"']([^\"']+)[\"']/g);\n    if (items) {\n      return items.map(item => item.replace(/[\"']/g, ''));\n    }\n  }\n  return [];\n}\n\nfunction cleanAndParseJSON(text) {\n  if (!text) return null;\n  \n  let cleanText = text;\n  cleanText = cleanText.replace(/^```json\\s*/gi, '').replace(/```\\s*$/gi, '');\n  \n  if (cleanText.startsWith('\"') && cleanText.endsWith('\"')) {\n    try {\n      cleanText = JSON.parse(cleanText);\n    } catch(e) {}\n  }\n  \n  cleanText = cleanText\n    .replace(/\\\\n/g, ' ')\n    .replace(/\\\\r/g, ' ')\n    .replace(/\\\\t/g, ' ');\n  \n  const jsonMatch = cleanText.match(/\\{[\\s\\S]*\\}/);\n  if (!jsonMatch) return null;\n  \n  try {\n    return JSON.parse(jsonMatch[0]);\n  } catch(e) {\n    return null;\n  }\n}\n\nconst items = [];\nconst allInputs = $input.all();\nconst allCorrelateOutputs = $('Correlate & Deduplicate').all();\n\nfor (let i = 0; i < allInputs.length; i++) {\n  const item = allInputs[i];\n  let agentOutput = item.json.output || item.json.text || '';\n  const originalAlert = allCorrelateOutputs[i]?.json || {};\n  \n  let analysis = null;\n  let parseError = null;\n  \n  try {\n    analysis = cleanAndParseJSON(agentOutput);\n    if (!analysis) {\n      parseError = 'Could not parse JSON, using regex fallback';\n    }\n  } catch (e) {\n    parseError = 'JSON parse failed: ' + e.message;\n  }\n  \n  // === EXTRAER DECISIONES ===\n  const priority = analysis?.classification?.priority || \n                   extractJsonValue(agentOutput, 'priority') || \n                   originalAlert.severity;\n  \n  let createTicket = analysis?.decision?.create_ticket;\n  if (createTicket === undefined || createTicket === null) {\n    const match = agentOutput.match(/[\"']create_ticket[\"']\\s*:\\s*(true|false)/i);\n    createTicket = match ? match[1] === 'true' : null;\n  }\n  \n  let blockIp = analysis?.decision?.block_ip;\n  if (blockIp === undefined || blockIp === null) {\n    const match = agentOutput.match(/[\"']block_ip[\"']\\s*:\\s*(true|false)/i);\n    blockIp = match ? match[1] === 'true' : null;\n  }\n  \n  if (createTicket === null || createTicket === undefined) {\n    createTicket = (priority === 'critical' || priority === 'high') ||\n                   (originalAlert.vt_reputation?.malicious_detections > 5);\n  }\n  \n  if (blockIp === null || blockIp === undefined) {\n    blockIp = (originalAlert.vt_reputation?.reputation_status === 'malicious') ||\n              (originalAlert.vt_reputation?.malicious_detections > 10) ||\n              (priority === 'critical' && originalAlert.threat_level > 80);\n  }\n  \n  const ticketPriority = analysis?.decision?.ticket_priority || \n                         extractJsonValue(agentOutput, 'ticket_priority') || 'high';\n  \n  // === MITRE ATT&CK ===\n  const mitreTechnique = analysis?.mitre_attack?.technique_id ||\n                         extractJsonValue(agentOutput, 'technique_id');\n  \n  const mitreTechniqueName = analysis?.mitre_attack?.technique_name ||\n                             extractJsonValue(agentOutput, 'technique_name');\n  \n  const mitreTactic = analysis?.mitre_attack?.tactic ||\n                      extractJsonValue(agentOutput, 'tactic');\n  \n  const assignedTeam = assignTeam(mitreTactic);\n  \n  // Related techniques\n  const relatedTechniques = analysis?.mitre_attack?.related_techniques || [];\n  let relatedTechniquesText = '';\n  if (relatedTechniques.length > 0) {\n    relatedTechniquesText = relatedTechniques.map(t => \n      `• ${t.technique_id} (${t.technique_name}): ${t.relationship}`\n    ).join('\\n');\n  }\n\n  // === DATA SOURCES ===\n  const dataSources = analysis?.mitre_attack?.data_sources || [];\n  let dataSourcesText = '';\n  if (dataSources.length > 0) {\n    dataSourcesText = dataSources.map(ds => \n      `• ${ds.source}: ${ds.component}`\n    ).join('\\n');\n  } else {\n    dataSourcesText = 'No data sources specified';\n  }\n  \n  // === HUNTING QUERIES ===\n  let splunkQuery = analysis?.hunting_queries?.splunk || null;\n  let elasticQuery = analysis?.hunting_queries?.elastic || null;\n  let queryDescription = analysis?.hunting_queries?.description || null;\n  \n  if (!splunkQuery) {\n    const splunkMatch = agentOutput.match(/splunk['\"]\\s*:\\s*['\"]([^'\"]{15,})['\"]/i);\n    if (splunkMatch) splunkQuery = splunkMatch[1];\n  }\n  \n  if (!elasticQuery) {\n    const elasticMatch = agentOutput.match(/elastic['\"]\\s*:\\s*['\"]([^'\"]{15,})['\"]/i);\n    if (elasticMatch) elasticQuery = elasticMatch[1];\n  }\n  \n  if (!queryDescription) {\n    const descMatches = agentOutput.match(/[\"']description[\"']\\s*:\\s*[\"']([^\"']{20,})[\"']/gi);\n    if (descMatches && descMatches.length > 0) {\n      const lastMatch = descMatches[descMatches.length - 1];\n      const valueMatch = lastMatch.match(/[\"']([^\"']{20,})[\"']\\s*$/);\n      if (valueMatch) queryDescription = valueMatch[1];\n    }\n  }\n  \n  splunkQuery = splunkQuery || `index=* src_ip=\"${originalAlert.src_ip}\" | stats count by action, user`;\n  elasticQuery = elasticQuery || `source.ip:\"${originalAlert.src_ip}\" AND event.category:*`;\n  queryDescription = queryDescription || 'Search for related activity from this source IP';\n  \n  // === ANALYSIS SUMMARY ===\n  let analysisSummary = analysis?.analysis?.summary || null;\n  if (!analysisSummary) {\n    const summaryMatch = agentOutput.match(/[\"']summary[\"']\\s*:\\s*[\"']([^\"']{10,})[\"']/i);\n    if (summaryMatch) analysisSummary = summaryMatch[1];\n  }\n  analysisSummary = analysisSummary || 'Security alert analyzed by AI agent';\n  \n  // === RECOMMENDED ACTIONS ===\n  let immediateActions = analysis?.recommended_actions?.immediate || [];\n  if (immediateActions.length === 0) {\n    immediateActions = extractJsonArray(agentOutput, 'immediate');\n  }\n  if (immediateActions.length === 0) {\n    immediateActions = [\n      `Investigate source IP ${originalAlert.src_ip}`,\n      'Review related logs in SIEM',\n      'Verify if attack was successful'\n    ];\n  }\n  \n  // Block reason\n  const blockReason = analysis?.decision?.block_reason || \n                      extractJsonValue(agentOutput, 'block_reason') ||\n                      (blockIp ? `Blocked: ${originalAlert.vt_reputation?.reputation_status} IP with ${originalAlert.vt_reputation?.malicious_detections} detections` : null);\n\n  // === ANOMALY DETECTION (desde Merge Anomaly Data) ===\n  const anomalyScore = originalAlert.anomaly_score || 0;\n  const isAnomaly = originalAlert.is_anomaly || false;\n  const anomalyFactors = originalAlert.anomaly_factors || [];\n  const anomalyFeatures = originalAlert.anomaly_features || {};\n  const anomalyHistory = originalAlert.anomaly_history || {};\n  \n  // Formatear factores de anomalía para el ticket\n  let anomalyFactorsText = '';\n  if (anomalyFactors.length > 0) {\n    anomalyFactorsText = anomalyFactors.map(f => `• ${f}`).join('\\n');\n  } else {\n    anomalyFactorsText = 'No anomaly factors identified';\n  }\n  \n  // Determinar nivel de anomalía\n  let anomalyLevel = 'LOW';\n  if (anomalyScore > 0.8) anomalyLevel = 'CRITICAL';\n  else if (anomalyScore > 0.6) anomalyLevel = 'HIGH';\n  else if (anomalyScore > 0.4) anomalyLevel = 'MEDIUM';\n\n  // === CONSTRUIR ALERTA ENRIQUECIDA ===\n  const enrichedAlert = {\n    ...originalAlert,\n    \n    // Estado\n    analyzed: true,\n    parse_error: parseError,\n    agent_analysis: analysis,\n    \n    // Decisiones\n    priority: priority,\n    create_ticket: createTicket,\n    ticket_priority: ticketPriority,\n    block_ip: blockIp,\n    block_reason: blockReason,\n    \n    // MITRE ATT&CK\n    mitre_technique: mitreTechnique,\n    mitre_technique_name: mitreTechniqueName,\n    mitre_tactic: mitreTactic,\n    related_techniques: relatedTechniques,\n    related_techniques_text: relatedTechniquesText,\n    data_sources: dataSources,\n    data_sources_text: dataSourcesText,\n    \n    // Hunting queries\n    splunk_query: splunkQuery,\n    elastic_query: elasticQuery,\n    query_description: queryDescription,\n    \n    // Analysis\n    analysis_summary: analysisSummary,\n    immediate_actions: immediateActions,\n    \n    // Anomaly Detection\n    anomaly_score: anomalyScore,\n    is_anomaly: isAnomaly,\n    anomaly_level: anomalyLevel,\n    anomaly_factors: anomalyFactors,\n    anomaly_factors_text: anomalyFactorsText,\n    anomaly_features: anomalyFeatures,\n    anomaly_history: anomalyHistory,\n    \n    // Enrutado\n    assigned_team: assignedTeam\n  };\n  \n  console.log(`Alert ${enrichedAlert.alert_id}: priority=${priority}, technique=${mitreTechnique}, team=${assignedTeam}, anomaly_score=${anomalyScore}, is_anomaly=${isAnomaly}`);\n  \n  items.push({ json: enrichedAlert });\n}\n\nreturn items;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1312,
+        16
+      ],
+      "id": "391b8f8f-b5ca-4570-bbeb-54976bc032a6",
+      "name": "Parsear respuesta Agente"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.create_ticket }}",
+                    "rightValue": "true",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "7216a882-ebc4-405c-a264-1ad6f990ce40"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "To Jira"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "loose",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "55c25308-5ca8-495f-bcbf-b38b1e0625eb",
+                    "leftValue": "={{ $json.block_ip }}",
+                    "rightValue": "true",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "To Firewall"
+            }
+          ]
+        },
+        "looseTypeValidation": true,
+        "options": {
+          "fallbackOutput": "extra",
+          "allMatchingOutputs": true
+        }
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.3,
+      "position": [
+        1584,
+        0
+      ],
+      "id": "87b52c79-000f-456b-8355-c1be7dd06c77",
+      "name": "Switch enrutado por decision"
+    },
+    {
+      "parameters": {
+        "project": {
+          "__rl": true,
+          "value": "10033",
+          "mode": "list",
+          "cachedResultName": "SEC"
+        },
+        "issueType": {
+          "__rl": true,
+          "value": "10037",
+          "mode": "list",
+          "cachedResultName": "Task"
+        },
+        "summary": "=[{{ $json.priority }}] {{ $json.alert_type }} from {{ $json.src_ip }}",
+        "additionalFields": {
+          "description": "=Security Alert: {{ $json.alert_id }}\n\n== ASSIGNED TEAM ==\n🎯 {{ $json.assigned_team || 'SOC Tier 1' }}\n\n== CORRELATION STATUS ==\n{{ $json.is_duplicate ? '⚠️ ALERTA CORRELACIONADA (Ocurrencia #' + $json.occurrence_count + ')\\nTicket original: ' + $json.correlated_with + '\\nEsta IP ha generado ' + $json.occurrence_count + ' alertas en ' + $json.correlation_window_minutes + ' minutos.' : '✅ Nueva alerta (primera ocurrencia)' }}\n\n== ANOMALY DETECTION ==\nScore: {{ $json.anomaly_score }} ({{ $json.anomaly_level }})\nIs Anomaly: {{ $json.is_anomaly ? '🚨 YES' : '✅ NO' }}\nFactors:\n{{ $json.anomaly_factors_text || 'No anomaly factors identified' }}\n\n== THREAT DETAILS ==\nType: {{ $json.alert_type }}\nPriority: {{ $json.priority }}\nThreat Level: {{ $json.threat_level }}/100\n\n== MITRE ATT&CK ==\nTactic: {{ $json.mitre_tactic || 'Unknown' }}\nPrimary Technique: {{ $json.mitre_technique || 'Unknown' }} - {{ $json.mitre_technique_name || 'Unknown' }}\n\nData Sources:\n{{ $json.data_sources_text || 'No data sources specified' }}\n\nRelated Techniques to Investigate:\n{{ $json.related_techniques_text || 'None identified' }}\n\n== SOURCE ==\nIP: {{ $json.src_ip }}\nCountry: {{ $json.vt_reputation?.country || 'Unknown' }}\nASN: {{ $json.vt_reputation?.as_owner || 'Unknown' }}\nVT Status: {{ $json.vt_reputation?.reputation_status || 'Unknown' }}\nMalicious Detections: {{ $json.vt_reputation?.malicious_detections || 0 }}\n\n== TARGET ==\nDestination: {{ $json.dst_ip }}:{{ $json.dst_port }}\n\n== AUTOMATED ACTIONS ==\nBlock IP requested: {{ $json.block_ip ? 'YES' : 'NO' }}\nBlock reason: {{ $json.block_reason || 'N/A' }}\n\n== AI ANALYSIS ==\n{{ $json.analysis_summary || 'No analysis available' }}\n\n== HUNTING QUERIES (Copy/Paste to SIEM) ==\nPurpose: {{ $json.query_description }}\n\nSplunk (SPL):\n{{ $json.splunk_query }}\n\nElastic (KQL):\n{{ $json.elastic_query }}\n\n== RECOMMENDED ACTIONS ==\n{{ $json.immediate_actions.join('\\n• ') }}"
+        }
+      },
+      "type": "n8n-nodes-base.jira",
+      "typeVersion": 1,
+      "position": [
+        1872,
+        -288
+      ],
+      "id": "a4d3dc34-35a9-42a5-b1cb-504bc44fe091",
+      "name": "Create an issue",
+      "credentials": {
+        "jiraSoftwareCloudApi": {
+          "id": "MgxjMVihpYI9KxbR",
+          "name": "Jira SW Cloud account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://172.17.0.1:5000/block",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"ip\": \"{{ $json.src_ip }}\",\n  \"reason\": \"{{ $json.block_reason || 'Blocked by Mini-SOC automation' }}\",\n  \"alert_id\": \"{{ $json.alert_id }}\",\n  \"threat_level\": {{ $json.threat_level }},\n  \"mitre_technique\": \"{{ $json.mitre_technique }}\"\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        1888,
+        -32
+      ],
+      "id": "d2f6638e-9e2b-4aae-a6c1-f65db5496154",
+      "name": "HTTP Request Firewall"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://172.17.0.1:5001/save-and-generate",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        1520,
+        256
+      ],
+      "id": "49abb42d-a602-468e-91bd-8e66606d071f",
+      "name": "guardar y generar PANEL",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "options": {
+          "customEmailConfig": "[\"UNSEEN\"]",
+          "trackLastMessageId": true
+        }
+      },
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2.1,
+      "position": [
+        -448,
+        -192
+      ],
+      "id": "c7d4b330-5ac4-4131-b47d-6275782e8bfa",
+      "name": "Email Trigger (IMAP)",
+      "credentials": {
+        "imap": {
+          "id": "BpBFWLczuzb8PKgO",
+          "name": "IMAP account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "claude-3-haiku-20240307",
+          "mode": "list",
+          "cachedResultName": "Claude Haiku 3"
+        },
+        "options": {
+          "maxTokensToSample": 4096,
+          "temperature": 0.1,
+          "topK": -1,
+          "topP": 1
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatAnthropic",
+      "typeVersion": 1.3,
+      "position": [
+        912,
+        240
+      ],
+      "id": "50384053-8e6b-41d7-b0bf-b046a041baba",
+      "name": "Anthropic Chat Model",
+      "credentials": {
+        "anthropicApi": {
+          "id": "7OAwME87RqgAChTx",
+          "name": "Anthropic account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "amount": 30
+      },
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2096,
+        -32
+      ],
+      "id": "423f1b8f-6342-44ed-8e42-ea53be3d7c14",
+      "name": "Wait",
+      "webhookId": "b57232de-fa4b-435b-b561-61b75fa89898"
+    },
+    {
+      "parameters": {
+        "url": "=http://172.17.0.1:5000/verify/{{ $('Parsear respuesta Agente').item.json.src_ip }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        2304,
+        -32
+      ],
+      "id": "16263dfa-a41c-4c51-b761-a6a657c5217d",
+      "name": "Verify Block Effectiveness",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "db9dc476-5743-4a04-ba3b-ec1bc4fe905b",
+              "leftValue": "={{ $json.effectiveness }}",
+              "rightValue": 0.5,
+              "operator": {
+                "type": "number",
+                "operation": "lt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2512,
+        -32
+      ],
+      "id": "5f002b69-73de-467b-b40e-604cf233e118",
+      "name": "Check Efectiveness"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://172.17.0.1:5000/unblock",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"ip\": \"{{ $json.ip }}\",\n  \"reason\": \"Low effectiveness ({{ $json.effectiveness }}) - automatic rollback\",\n  \"rollback\": true\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        2720,
+        -128
+      ],
+      "id": "551149e5-4959-45cb-b12e-b9be134b0b56",
+      "name": "Rollback"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://172.17.0.1:5002/analyze",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"src_ip\": \"{{ $json.src_ip }}\",\n  \"dst_ip\": \"{{ $json.dst_ip }}\",\n  \"dst_port\": \"{{ $json.dst_port }}\",\n  \"alert_type\": \"{{ $json.alert_type }}\",\n  \"severity\": \"{{ $json.severity }}\",\n  \"alert_id\": \"{{ $json.alert_id }}\",\n  \"vt_reputation\": {{ JSON.stringify($json.vt_reputation) }}\n}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        384,
+        16
+      ],
+      "id": "586a7279-2544-4386-a05e-5314b6e20b73",
+      "name": "Anomaly Detection",
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// =====================================================\n// MERGE ANOMALY DATA\n// =====================================================\n\nconst items = [];\nconst anomalyInputs = $input.all();\nconst vtInputs = $('Process VT Response').all();\n\nfor (let i = 0; i < anomalyInputs.length; i++) {\n  const anomalyData = anomalyInputs[i].json;\n  const originalData = vtInputs[i]?.json || {};\n  \n  // Si hubo error en anomaly detection, usar valores por defecto\n  const hasError = anomalyData.error || !anomalyData.anomaly_score;\n  \n  // Combinar datos originales con anomaly detection\n  const merged = {\n    ...originalData,\n    \n    // Añadir datos de anomalía\n    anomaly_score: hasError ? 0 : (anomalyData.anomaly_score || 0),\n    is_anomaly: hasError ? false : (anomalyData.is_anomaly || false),\n    anomaly_factors: hasError ? ['Anomaly detection unavailable'] : (anomalyData.anomaly_factors || []),\n    anomaly_features: hasError ? {} : (anomalyData.features || {}),\n    anomaly_history: hasError ? {} : (anomalyData.history_summary || {})\n  };\n  \n  items.push({ json: merged });\n}\n\nreturn items;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        592,
+        16
+      ],
+      "id": "bbd17dd1-f16c-48a3-8105-a3d254fda114",
+      "name": "Merge Anomaly Data"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "normalizar alertas",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "normalizar alertas": {
+      "main": [
+        [
+          {
+            "node": "VirusTotal enriquecimiento",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "VirusTotal enriquecimiento": {
+      "main": [
+        [
+          {
+            "node": "Process VT Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process VT Response": {
+      "main": [
+        [
+          {
+            "node": "Anomaly Detection",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Correlate & Deduplicate": {
+      "main": [
+        [
+          {
+            "node": "SOC Analyst Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SOC Analyst Agent": {
+      "main": [
+        [
+          {
+            "node": "Parsear respuesta Agente",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parsear respuesta Agente": {
+      "main": [
+        [
+          {
+            "node": "Switch enrutado por decision",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "guardar y generar PANEL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch enrutado por decision": {
+      "main": [
+        [
+          {
+            "node": "Create an issue",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HTTP Request Firewall",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "guardar y generar PANEL": {
+      "main": [
+        []
+      ]
+    },
+    "Email Trigger (IMAP)": {
+      "main": [
+        [
+          {
+            "node": "normalizar alertas",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anthropic Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "SOC Analyst Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request Firewall": {
+      "main": [
+        [
+          {
+            "node": "Wait",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait": {
+      "main": [
+        [
+          {
+            "node": "Verify Block Effectiveness",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Block Effectiveness": {
+      "main": [
+        [
+          {
+            "node": "Check Efectiveness",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Efectiveness": {
+      "main": [
+        [
+          {
+            "node": "Rollback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anomaly Detection": {
+      "main": [
+        [
+          {
+            "node": "Merge Anomaly Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge Anomaly Data": {
+      "main": [
+        [
+          {
+            "node": "Correlate & Deduplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "e9ba18d0-93d1-43a5-86f8-9482ce927d60",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "e2572be31ae8e3e961a48ff688b1d8fb8c636dc2e314f2614e9462927b96b049"
+  },
+  "id": "HjGw1OruDqyPluBU",
+  "tags": []
+}
